@@ -89,112 +89,155 @@ def filter_id(input_path: str, output_path: str):
             f.write(line)
         id_df.to_csv(f, sep='\t', index=False, lineterminator='\n')
 
-def detect_foot_and_stance(tracking_df: pd.DataFrame, force_df: pd.DataFrame, threshold: float, trial_name: str, pickle_path: str):
+def _mask_to_segs(mask):
     """
-    Function for re-naming ground reaction force data. Compares center of pressure data during gait cycles to heel marker x coordinates and assigns ground reaction forces to left or right foot
+    (start, end) index pairs of the True runs in a boolean mask, end exclusive.
+    Runs that touch the first or last sample are dropped (incomplete contacts).
+    """
+    starts = np.where(np.diff(mask.astype(int)) == 1)[0] + 1
+    ends = np.where(np.diff(mask.astype(int)) == -1)[0] + 1
+    #edge cases
+    if ends.size and starts.size and ends[0] < starts[0]:
+        ends = ends[1:]
+    if starts.size > ends.size:
+        starts = starts[:len(ends)]
+    return list(zip(starts, ends))
+
+
+def _filter_contact(x, b, a):
+    """
+    Zero-lag low-pass of one plate contact's samples only. Filtering a whole
+    trial instead lets the zeros recorded while the plate is unloaded bleed
+    into the contact, pulling the COP toward the lab origin at heel strike and
+    toe-off. Odd padding (point reflection about each end) keeps a linear COP
+    progression exact at the edges.
+    """
+    x = np.asarray(x, dtype=float)
+    if len(x) <= 3 * max(len(a), len(b)):
+        return x
+    return filtfilt(b, a, x, padtype='odd', padlen=len(x) - 1)
+
+
+def detect_foot_and_stance(tracking_df: pd.DataFrame, force_df: pd.DataFrame, threshold: float,
+                           trial_name: str, pickle_path: str, min_duration: float = 0.5,
+                           min_contact: float = 0.02, cop_cutoff: float = 6, fs: float = 2000):
+    """
+    Function for re-naming ground reaction force data. Splits each force plate's data into
+    contacts, assigns each contact to the left or right foot by comparing its center of pressure
+    to the heel marker x coordinates, and builds left/right force, COP and torque channels plus
+    stance windows.
+
+    A contact is a run of plate vertical force above `threshold`. A foot that lands across two
+    plates leaves an overlapping contact on each, so overlapping contacts assigned to the same
+    foot are merged into one stance: forces add, the COP is the vertical-force-weighted mean of
+    the plate COPs, and the torque is taken about that combined COP. A stance is kept if it lasts
+    at least `min_duration`; contacts shorter than `min_contact` (threshold chatter at contact
+    edges) are ignored. Each contact's COP and torque are low-pass filtered over that contact
+    only.
+
+    Up to v3 every plate contact was its own stance and contacts under 0.5 s were dropped, so a
+    straddled stance either lost the short contact's force or became two overlapping windows with
+    the two plate COPs summed; COP and torque were filtered over the whole trial, zeros included.
 
     Parameters
     ----------
     tracking_df : dataframe containing rotated and scaled tracking data of x coordinates for heel markers
-    force_df : dataframe containing rotated and scaled ground reaction force data, point data, and ground torque data
+    force_df : dataframe containing rotated and scaled ground reaction force data, point data, and ground torque data (process_grf output; COP and torque unfiltered)
     threshold : force threshold for extracting gait cycles
     trial_name : string containing the name of the subject, speed, and trial number. Used as a key in the dictionary that stores stance phase times for each trial
     pickle_path : string specifying the file directory in which prcoessed grf pickles are stored for later use
+    min_duration : shortest stance kept (s)
+    min_contact : shortest plate contact assigned to a foot (s)
+    cop_cutoff : low-pass cutoff for COP and torque (Hz)
+    fs : force sampling rate (Hz)
 
     Returns
     -------
     final_df : re-formatted dataframe of ground reaction force data that is either right foot or left foot, rather than one of three force plates
-    stance_segs : dictionary with keys as trial name and values as left and right stance segment times
+    stance_segs : dictionary with keys as trial name and values as left and right stance segment times, in time order
     """
     #initialize dictionary for current trial
     stance_segs = {trial_name: {'left': [], 'right': []}}
-    #helper function for finding start/end indices from a binary mask
-    def mask_to_segs(mask):
-        starts = np.where(np.diff(mask.astype(int)) == 1)[0] + 1
-        ends = np.where(np.diff(mask.astype(int)) == -1)[0] + 1
-        #edge cases
-        if ends.size and starts.size and ends[0] < starts[0]:
-            ends = ends[1:]
-        if starts.size > ends.size:
-            starts = starts[:len(ends)]
-        return list(zip(starts, ends))
-    
-    #initialize new data structures for grf data (left and right vs 1, 2, and 3)
-    left_force = np.zeros((len(force_df), 3))
-    right_force = np.zeros((len(force_df), 3))
-    left_cop = np.zeros((len(force_df), 4))
-    right_cop = np.zeros((len(force_df), 4))
-    left_torque = np.zeros((len(force_df), 3))
-    right_torque = np.zeros((len(force_df), 3))
+    n = len(force_df)
     time_force = np.asarray(force_df['time'].values)
     tracking_time = np.asarray(tracking_df['Time'].values)
-    l_heel = np.asarray(tracking_df['L.Heel'].values)
-    r_heel = np.asarray(tracking_df['R.Heel'].values)
+    heels = {'left': np.asarray(tracking_df['L.Heel'].values),
+             'right': np.asarray(tracking_df['R.Heel'].values)}
+    b, a = butter(2, cop_cutoff / (0.5 * fs), btype='low')  # type: ignore
+    #split each plate into contacts and assign each contact to a foot
+    contacts = {'left': [], 'right': []}
     prev_foot = 'unknown'
-    #generate dataframes from raw force data
     for i in range(1, 4):
-        fx = np.asarray(force_df[f'FX{i}'].values)
-        fy = np.asarray(force_df[f'FY{i}'].values)
-        fz = np.asarray(force_df[f'FZ{i}'].values)
-        copx = np.asarray(force_df[f'X{i}'].values)
-        copy = np.asarray(force_df[f'Y{i}'].values)
-        copz = np.asarray(force_df[f'Z{i}'].values)
-        tx = np.asarray(force_df[f'MX{i}'].values)
-        ty = np.asarray(force_df[f'MY{i}'].values)
-        tz = np.asarray(force_df[f'MZ{i}'].values)
-        
-        on_ground = fy > threshold
-        trial_segs = mask_to_segs(on_ground)
-        if not trial_segs:
-            continue
-        #trim segments that are not stances
-        min_duration = 0.5
-        valid_segs = []
-        for (s, e) in trial_segs:
-            duration = time_force[e] - time_force[s]
-            if duration >= min_duration:
-                valid_segs.append((s,e))
-        trial_segs = valid_segs
-        #loop through valid segments to reassign grf columns
-        for (s, e) in trial_segs:
-            #get times from tracking and force data that correspond with valid segment start/ends
+        fy = np.asarray(force_df[f'FY{i}'].values, dtype=float)
+        for (s, e) in _mask_to_segs(fy > threshold):
             force_t1, force_t2 = time_force[s], time_force[e]
-            force_tseg = time_force[s:e]               # length N_force
-            # pick the tracking samples over the whole segment window
+            if force_t2 - force_t1 < min_contact:
+                continue
+            # pick the tracking samples over the whole contact
             tracking_mask = (tracking_time >= force_t1) & (tracking_time <= force_t2)
             if tracking_mask.sum() < 2:
                 continue
-
+            force = force_df[[f'FX{i}', f'FY{i}', f'FZ{i}']].values[s:e].astype(float)
+            cop = np.column_stack([_filter_contact(force_df[f'{c}{i}'].values[s:e], b, a)
+                                   for c in ('X', 'Y', 'Z')])
+            torque = np.column_stack([_filter_contact(force_df[f'{m}{i}'].values[s:e], b, a)
+                                      for m in ('MX', 'MY', 'MZ')])
+            # distances between cop and heel markers (interpolated to force timestamps)
             t_tr = tracking_time[tracking_mask]
-            l_tr = l_heel[tracking_mask]
-            r_tr = r_heel[tracking_mask]
+            lheel_force = np.interp(time_force[s:e], t_tr, heels['left'][tracking_mask])
+            rheel_force = np.interp(time_force[s:e], t_tr, heels['right'][tracking_mask])
+            dist_L = np.mean(np.abs(cop[:, 0] - lheel_force))
+            dist_R = np.mean(np.abs(cop[:, 0] - rheel_force))
+            if dist_L + 1e-6 < dist_R:
+                side = 'left'
+            elif dist_R + 1e-6 < dist_L:
+                side = 'right'
+            elif prev_foot == 'right':
+                side = 'left'
+            else:
+                side = 'right'
+            prev_foot = side
+            contacts[side].append({'s': s, 'e': e, 'force': force, 'cop': cop, 'torque': torque})
 
-            # interpolate heel x to force timestamps
-            lheel_force = np.interp(force_tseg, t_tr, l_tr)
-            rheel_force = np.interp(force_tseg, t_tr, r_tr)
+    channels = {}
+    for side, side_contacts in contacts.items():
+        force = np.zeros((n, 3))
+        cop = np.zeros((n, 5))   # x, y, z, then x and z relative to their values at the first vertical-force peak
+        torque = np.zeros((n, 3))
+        #merge overlapping contacts of this foot (one foot across two plates) into stances
+        stances = []
+        for c in sorted(side_contacts, key=lambda c: c['s']):
+            if stances and c['s'] < stances[-1]['e']:
+                stances[-1]['e'] = max(stances[-1]['e'], c['e'])
+                stances[-1]['contacts'].append(c)
+            else:
+                stances.append({'s': c['s'], 'e': c['e'], 'contacts': [c]})
+        for st in stances:
+            s, e = st['s'], st['e']
+            if time_force[e] - time_force[s] < min_duration:
+                continue
+            if len(st['contacts']) == 1:
+                c = st['contacts'][0]
+                force[s:e] = c['force']
+                cop[s:e, :3] = c['cop']
+                torque[s:e] = c['torque']
+            else:
+                for c in st['contacts']:
+                    force[c['s']:c['e']] += c['force']
+                    cop[c['s']:c['e'], :3] += c['cop'] * c['force'][:, [1]]
+                cop[s:e, :3] /= force[s:e, [1]]
+                # each plate's torque plus its force's moment about the combined COP
+                for c in st['contacts']:
+                    r = c['cop'] - cop[c['s']:c['e'], :3]
+                    torque[c['s']:c['e']] += c['torque'] + np.cross(r, c['force'])
 
-            copx_seg = copx[s:e]
-
-            # distances between cop and heel markers for side classification 
-            dist_L = np.mean(np.abs(copx_seg - lheel_force))
-            dist_R = np.mean(np.abs(copx_seg - rheel_force))
-
-            #get vertical reaction force segment
-            fy_seg   = fy[s:e]
-
+            #COP x and z relative to their values at the first vertical-force peak, until the last peak
+            fy_seg = force[s:e, 1]
+            copx_seg = cop[s:e, 0]
             copx_norm = np.zeros_like(copx_seg)
-            # find peaks with adaptive prominence + spacing
-            #min_prom_frac = 0.15
-            min_dist_s = 0.2
-            #width_s = 0.1
-            fs = 2000
-            #prom = min_prom_frac * np.max(fy_seg) if np.max(fy_seg) > 0 else 0
-            dist = int(min_dist_s * fs)
-            #width = width_s * fs
-
+            dist = int(0.2 * fs)
             peaks, props = find_peaks(fy_seg, height = 0.5 * np.max(fy_seg), distance=dist)
             N = len(fy_seg)
-
             if peaks.size >= 2:
                 pk1 = peaks[0]
                 pk2 = peaks[-1]
@@ -207,43 +250,16 @@ def detect_foot_and_stance(tracking_df: pd.DataFrame, force_df: pd.DataFrame, th
                 pk1 = int(np.argmax(fy_seg))
                 pk2 = N
             copx_norm[pk1:pk2] = copx_seg[pk1:pk2] - copx_seg[pk1]
+            cop[s:e, 3] = copx_norm
+            # z the same way (v4+: the lab-frame z position says where on the walkway the
+            # foot landed, and Uhlrich's treadmill cop_z is relative like this)
+            copz_seg = cop[s:e, 2]
+            cop[s + pk1:s + pk2, 4] = copz_seg[pk1:pk2] - copz_seg[pk1]
+            stance_segs[trial_name][side].append((time_force[s], time_force[e]))
+        channels[side] = (force, cop, torque)
 
-            if dist_L + 1e-6 < dist_R:
-                side = 'left'
-            elif dist_R + 1e-6 < dist_L:
-                side = 'right'
-            elif prev_foot == 'right':
-                side = 'left'
-            else:
-                side = 'right'
-            #update grf data and segment dictionary according to which foot is assigned to the stance segment
-            if side == 'left':
-                prev_foot = 'left'
-                left_force[s:e, 0] += fx[s:e]
-                left_force[s:e, 1] += fy[s:e]
-                left_force[s:e, 2] += fz[s:e]
-                left_cop[s:e, 0] += copx[s:e]
-                left_cop[s:e, 1] += copy[s:e]
-                left_cop[s:e, 2] += copz[s:e]
-                left_cop[s:e, 3] += copx_norm
-                left_torque[s:e, 0] += tx[s:e]
-                left_torque[s:e, 1] += ty[s:e]
-                left_torque[s:e, 2] += tz[s:e]
-                stance_segs[trial_name]['left'].append((force_t1, force_t2))
-            else:
-                prev_foot = 'right'
-                right_force[s:e, 0] += fx[s:e]
-                right_force[s:e, 1] += fy[s:e]
-                right_force[s:e, 2] += fz[s:e]
-                right_cop[s:e, 0] += copx[s:e]
-                right_cop[s:e, 1] += copy[s:e]
-                right_cop[s:e, 2] += copz[s:e]
-                right_cop[s:e, 3] += copx_norm
-                right_torque[s:e, 0] += tx[s:e]
-                right_torque[s:e, 1] += ty[s:e]
-                right_torque[s:e, 2] += tz[s:e]
-                stance_segs[trial_name]['right'].append((force_t1, force_t2))
-
+    right_force, right_cop, right_torque = channels['right']
+    left_force, left_cop, left_torque = channels['left']
     # Combine into a final output DataFrame
     final_df = pd.DataFrame({
         'time': time_force,
@@ -256,6 +272,7 @@ def detect_foot_and_stance(tracking_df: pd.DataFrame, force_df: pd.DataFrame, th
         'ground_force_py': right_cop[:, 1],
         'ground_force_pz': right_cop[:, 2],
         'ground_force_new_px' : right_cop[:, 3],
+        'ground_force_new_pz' : right_cop[:, 4],
         # Left forces
         '1_ground_force_vx': left_force[:, 0],
         '1_ground_force_vy': left_force[:, 1],
@@ -265,6 +282,7 @@ def detect_foot_and_stance(tracking_df: pd.DataFrame, force_df: pd.DataFrame, th
         '1_ground_force_py': left_cop[:, 1],
         '1_ground_force_pz': left_cop[:, 2],
         '1_ground_force_new_px' : left_cop[:, 3],
+        '1_ground_force_new_pz' : left_cop[:, 4],
         # Right torques
         'ground_torque_x': right_torque[:, 0],
         'ground_torque_y': right_torque[:, 1],
@@ -273,12 +291,13 @@ def detect_foot_and_stance(tracking_df: pd.DataFrame, force_df: pd.DataFrame, th
         '1_ground_torque_x': left_torque[:, 0],
         '1_ground_torque_y': left_torque[:, 1],
         '1_ground_torque_z': left_torque[:, 2],
-       
+
     })
     #write our final df to a .pkl file for faster loading because we will need it later
     os.makedirs(pickle_path, exist_ok=True)
     final_df.to_pickle(os.path.join(pickle_path, trial_name))
-    final_df = final_df.drop(columns=['1_ground_force_new_px', 'ground_force_new_px'])
+    final_df = final_df.drop(columns=['1_ground_force_new_px', 'ground_force_new_px',
+                                      '1_ground_force_new_pz', 'ground_force_new_pz'])
     return final_df, stance_segs        
 
 def process_hjc_trc(input_path: str, output_path: str, markers_to_drop: list):
@@ -385,7 +404,11 @@ def process_hjc_trc(input_path: str, output_path: str, markers_to_drop: list):
 
 def process_grf(input_path: str):
     """
-    Transforms raw ground reaction force by adding X and Y ground torques and applying a rotation to force, torque and center of pressure data. Also filters and converts center of pressure data from mm to m. 
+    Transforms raw ground reaction force by adding X and Y ground torques and applying a rotation to force, torque and center of pressure data. Also converts center of pressure data from mm to m.
+
+    COP and torque are left unfiltered: detect_foot_and_stance filters them
+    within each plate contact. Up to v3 they were filtered here over the whole
+    trial, including the zeros between contacts.
 
     Parameters
     ----------
@@ -427,29 +450,9 @@ def process_grf(input_path: str):
         forces_df[[f'X{i}', f'Y{i}', f'Z{i}']] = P
         T = forces_df[[f'MX{i}', f'MY{i}', f'MZ{i}']].astype(float).values
         forces_df[[f'MX{i}', f'MY{i}', f'MZ{i}']] = (T @ R.T) / 1000
-    #separate COP and torque data
-    cop_cols = [
-                col for col in forces_df.columns if col[:1] in ['X', 'Y', 'Z']
-                and col[1:].isdigit()
-            ]
-    cop_df = forces_df[cop_cols].copy()
-    torque_cols = [
-                    col for col in forces_df.columns if col[:2] in['MX', 'MY', 'MZ'] 
-                    and col[2:].isdigit()
-                ]
-    torque_df=forces_df[torque_cols].copy()
-    #filter COP and torque data @ 6hz with a 2000 hz sampling rate
-    lowpass_filter_df(cop_df, 6, 2000)
-    lowpass_filter_df(torque_df, 6, 2000)
-    forces_df = forces_df.drop(cop_cols, axis = 1)
-    forces_df = forces_df.drop(torque_cols, axis=1)
-    #add COP's back to full dataframe
-    final_df = pd.concat([cop_df, forces_df, torque_df], axis = 1)
-    #ensure time col starts from 0 and is furthest to the left
-    #final_df['time'] = final_df['time'] - final_df['time'].iloc[0]
-    final_cols = ['time'] + [c for c in final_df.columns if c != 'time']
-    final_df = final_df[final_cols]
-    return final_df
+    #ensure time col is furthest to the left
+    final_cols = ['time'] + [c for c in forces_df.columns if c != 'time']
+    return forces_df[final_cols]
 
 def preprocess_trc_grf(trc_ip: str, 
                        trc_op: str, 

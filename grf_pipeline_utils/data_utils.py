@@ -198,8 +198,18 @@ def plot_achilles_force(y_train: np.ndarray, muscle_index: int = 8):
 def data_to_segs(muscles, seg_times, problem_trials, grf_pickle_dir, muscle_force_dir,
                  problematic_seg_keys, add_achilles=True,
                  jrf_dir=None, jrf_filename='results_JointReaction_ReactionLoads.sto',
-                 jrf_col_map=None):
+                 jrf_col_map=None, require_coverage=True, relative_cop_z=False):
     """
+    relative_cop_z: cop_z relative to its value at the first vertical-force peak
+    (the pickles' '*ground_force_new_pz', as cop_x), instead of the lab-frame z
+    position -- where on the walkway the foot landed (v1-v3). v4+.
+
+    require_coverage: raise if a stance window extends past its trial's muscle
+    (or JRF) data by more than 1.5 samples -- its segments would otherwise be
+    shorter than the GRF segment and get stretched over the stance when
+    resampled (the v1-v3 IK and SO stopped at 2.9 s). False keeps the old
+    behaviour (truncated segments).
+
     jrf_col_map: dict mapping output key -> {'r': sto_col_right, 'l': sto_col_left}
     Example:
         jrf_col_map = {
@@ -252,7 +262,9 @@ def data_to_segs(muscles, seg_times, problem_trials, grf_pickle_dir, muscle_forc
 
         return jrf_time, jrf_data
 
+    pz_col = 'ground_force_new_pz' if relative_cop_z else 'ground_force_pz'
     problematic_segs = []
+    uncovered = []
     # loop thru all subjects and create their dictionary slots for each muscle specified
     for subject, trials in seg_times.items():
         compiled_segs[subject] = {
@@ -308,6 +320,16 @@ def data_to_segs(muscles, seg_times, problem_trials, grf_pickle_dir, muscle_forc
 
                     if (not grf_mask.any()) or (not m_mask.any()):
                         continue
+                    # muscle/JRF data that stop inside the window would be
+                    # resampled onto the whole stance, out of step with the GRF
+                    tol = 1.5 * np.median(np.diff(muscle_time))
+                    spans = [(muscle_time[m_mask][0], muscle_time[m_mask][-1])]
+                    if fetch_jrf:
+                        jt = jrf_time[(jrf_time >= s) & (jrf_time <= e)]
+                        spans.append((jt[0], jt[-1]) if len(jt) else (np.inf, -np.inf))
+                    if any(a - s > tol or e - b > tol for a, b in spans):
+                        uncovered.append((trial_name, side, s, e, min(a for a, _ in spans),
+                                          min(b for _, b in spans)))
 
                     # pick GRF columns based on side (matching your current naming)
                     if side == "right":
@@ -315,14 +337,14 @@ def data_to_segs(muscles, seg_times, problem_trials, grf_pickle_dir, muscle_forc
                         force_seg_y = grf_df.loc[grf_mask, "ground_force_vy"].to_numpy()
                         force_seg_z = grf_df.loc[grf_mask, "ground_force_vz"].to_numpy()
                         pressure_seg_x = grf_df.loc[grf_mask, "ground_force_new_px"].to_numpy()
-                        pressure_seg_z = grf_df.loc[grf_mask, "ground_force_pz"].to_numpy()
+                        pressure_seg_z = grf_df.loc[grf_mask, pz_col].to_numpy()
                         mdata = muscle_r
                     else:
                         force_seg_x = grf_df.loc[grf_mask, "1_ground_force_vx"].to_numpy()
                         force_seg_y = grf_df.loc[grf_mask, "1_ground_force_vy"].to_numpy()
                         force_seg_z = (-1.0 * grf_df.loc[grf_mask, "1_ground_force_vz"]).to_numpy()
                         pressure_seg_x = grf_df.loc[grf_mask, "1_ground_force_new_px"].to_numpy()
-                        pressure_seg_z = (-1.0 * grf_df.loc[grf_mask, "1_ground_force_pz"]).to_numpy()
+                        pressure_seg_z = (-1.0 * grf_df.loc[grf_mask, "1_" + pz_col]).to_numpy()
                         mdata = muscle_l
 
                     compiled_segs[subject]["grf_x"].append(force_seg_x)
@@ -353,7 +375,121 @@ def data_to_segs(muscles, seg_times, problem_trials, grf_pickle_dir, muscle_forc
                                 jrf_side[out_key][jrf_mask] = -1 * jrf_side[out_key][jrf_mask] 
                             compiled_segs[subject][out_key].append(jrf_side[out_key][jrf_mask])
 
+    if uncovered and require_coverage:
+        raise ValueError(
+            '%d stance windows extend past their muscle/JRF data (trial, side, start, end, '
+            'data start, data end) -- did IK/SO stop early?\n%s' % (
+                len(uncovered), '\n'.join('  %s %s %.3f-%.3f, data %.3f-%.3f' % u
+                                          for u in uncovered[:20])))
     return compiled_segs, problematic_segs
+
+def extract_uhlrich_segments(data_dir, subject_ids, trial_names, base_muscles, jrf_cols,
+                             grf_dir='ExpmtlData/GRF', so_dir='StaticOpt', legacy=False,
+                             length_range=(20, 70), belt_speed=1.25):
+    """
+    Uhlrich et al. (2022) treadmill stances as per-subject segment lists -- the
+    structure Uhlrich_Batch_Processing builds: grf_x/y/z, cop_x/z, trial_name,
+    base_muscles (achilles = gaslat + gasmed + soleus) and the jrf_cols keys
+    ({key: (right column, left column)}) -- plus each kept stance's window
+    {subject: {trial: {'right': [(t0, t1)], 'left': [...]}}} in the same order,
+    for stance_reserve_fractions / stance_kinematic_checks /
+    filter_segments_by_rules.
+
+    A stance runs from the sample before the foot's vertical force turns
+    positive to the sample after it returns to zero; left-foot z quantities are
+    mirrored. COP x is relative to its value at the first vertical-force peak
+    plus belt_speed x time (the belt carries the foot backward), COP z relative
+    to that peak, both zero outside the peaks.
+
+    legacy=True reproduces v1-v3: stances dropped below absolute vertical
+    forces of 100 / 475 / 300 N at 10 / 30 / 80% of stance or with ehl above
+    100 N, and the COP kept between the first two peaks only (zero with fewer).
+    legacy=False (v4+) leaves screening to filter_segments_by_rules and takes
+    the COP from the first to the last peak, as Silder's detect_foot_and_stance.
+    Both drop stances outside length_range samples.
+
+    Returns (segs, seg_times, counts).
+    """
+    from scipy.signal import find_peaks
+
+    muscles = [m for m in base_muscles if m != 'achilles']
+    segs, seg_times = {}, {}
+    counts = Counter()
+    for sid in subject_ids:
+        subj = f'Subject{sid}'
+        segs[subj] = {'grf_x': [], 'grf_y': [], 'grf_z': [], 'cop_x': [], 'cop_z': [],
+                      'trial_name': [], **{m: [] for m in base_muscles},
+                      **{k: [] for k in jrf_cols}}
+        seg_times[subj] = {}
+        for trial in trial_names:
+            paths = [os.path.join(data_dir, subj, grf_dir, f'{trial}_forces.mot'),
+                     os.path.join(data_dir, subj, so_dir, trial, 'results_forces.sto'),
+                     os.path.join(data_dir, subj, so_dir, trial,
+                                  'results_JointReaction_JointRxn_ReactionLoads.sto')]
+            if not all(os.path.exists(p) for p in paths):
+                counts['missing_trials'] += 1
+                continue
+            grf, mus, jrf = (_read_opensim_table(p) for p in paths)
+            t = grf['time'].to_numpy()
+            fs = round(1 / np.median(np.diff(t)))   # 50 Hz (49.9999... from the time column)
+            seg_times[subj][trial] = {'right': [], 'left': []}
+            for side, pre, sfx, z_sign in (('right', '', 'r', 1.0), ('left', '1_', 'l', -1.0)):
+                fy = grf[pre + 'ground_force_vy'].to_numpy()
+                fx = grf[pre + 'ground_force_vx'].to_numpy()
+                fz = grf[pre + 'ground_force_vz'].to_numpy()
+                px = grf[pre + 'ground_force_px'].to_numpy()
+                pz = grf[pre + 'ground_force_pz'].to_numpy()
+                crossings = np.where(np.diff(fy > 0) == 1)[0] + 1
+                if fy[0] > 0:
+                    crossings = crossings[1:]
+                for j in range(len(crossings) // 2):
+                    s, e = crossings[2 * j] - 1, crossings[2 * j + 1] + 1
+                    counts['stances'] += 1
+                    y_seg = fy[s:e]
+                    n = len(y_seg)
+                    if legacy and (y_seg[int(n * 0.10)] < 100 or y_seg[int(n * 0.80)] < 300
+                                   or y_seg[int(n * 0.30)] < 475):
+                        counts['legacy_misstep'] += 1
+                        continue
+                    peaks, _ = find_peaks(y_seg, height=0.5 * np.max(y_seg), distance=int(0.2 * fs))
+                    cop_x, cop_z = np.zeros(n), np.zeros(n)
+                    if legacy:
+                        window = (peaks[0], peaks[1]) if peaks.size >= 2 else None
+                    elif peaks.size >= 2:
+                        window = (peaks[0], peaks[-1])
+                    else:
+                        window = (peaks[0] if peaks.size else int(np.argmax(y_seg)), n)
+                    if window is not None:
+                        a, b = window
+                        # v1-v3 indexed the trial's time with stance-relative
+                        # indices -- the same at a uniform sample rate
+                        dt = t[a:b] - t[a] if legacy else t[s + a:s + b] - t[s + a]
+                        cop_x[a:b] = px[s:e][a:b] - px[s:e][a] + dt * belt_speed
+                        cop_z[a:b] = z_sign * (pz[s:e][a:b] - pz[s:e][a])
+                    if legacy and mus[f'ehl_{sfx}'].to_numpy()[s:e].max() > 100:
+                        counts['legacy_ehl'] += 1
+                        continue
+                    if not length_range[0] <= n <= length_range[1]:
+                        counts['length'] += 1
+                        continue
+                    d = segs[subj]
+                    d['grf_x'].append(fx[s:e])
+                    d['grf_y'].append(y_seg)
+                    d['grf_z'].append(z_sign * fz[s:e])
+                    d['cop_x'].append(cop_x)
+                    d['cop_z'].append(cop_z)
+                    d['trial_name'].append(trial)
+                    for m in muscles:
+                        d[m].append(mus[f'{m}_{sfx}'].to_numpy()[s:e])
+                    d['achilles'].append(sum(mus[f'{m}_{sfx}'].to_numpy()[s:e]
+                                             for m in ('gaslat', 'gasmed', 'soleus')))
+                    for k, cols in jrf_cols.items():
+                        v = jrf[cols[0] if side == 'right' else cols[1]].to_numpy()[s:e]
+                        d[k].append(z_sign * v if k.endswith('_fz') else v)
+                    seg_times[subj][trial][side].append((float(t[s]), float(t[min(e, len(t)) - 1])))
+                    counts['kept'] += 1
+    return segs, seg_times, dict(counts)
+
 
 def get_all_segments(resampled_segs, key):
     """
@@ -495,6 +631,664 @@ def filter_segments(
                 filtered_dict[subj][key] = val
 
     return filtered_dict, dropped, bands
+
+
+def filter_segments_by_condition(
+    seg_dict,
+    muscle_keys,
+    condition_fn,
+    condition_key='trial_name',
+    consistency_mode='any',
+    band_k=5.5,
+    rms_threshold=0.75,
+    mean_threshold=0.33,
+    floor_frac=0.1,
+    min_cell_size=5,
+):
+    """
+    Outlier filter judged within each subject x condition cell, instead of
+    against bands pooled over every subject like filter_segments. A pooled band
+    also trims real between-subject structure (age, sex, walking speed); a
+    per-cell band only asks whether a cycle is abnormal for that person in that
+    condition.
+
+    Segments are grouped by condition_fn(seg_dict[subj][condition_key][i])
+    (Silder: walking speed, lambda tn: tn.split('_')[1]); a subject without
+    condition_key is one cell. Per cell and channel the band is
+    median +/- band_k * sigma, sigma = 1.4826 * MAD -- robust, because with
+    5-40 cycles per cell a single failed static-optimization solution inflates
+    a mean/SD band enough to hide itself. sigma is floored at floor_frac x the
+    channel's pooled SD (time-averaged) so near-zero MAD at inactive
+    timepoints doesn't flag noise. A segment is flagged on a channel by the
+    same two criteria as filter_segments: RMS-of-excess beyond the band above
+    rms_threshold, or more than mean_threshold of timepoints beyond
+    0.8 * band_k * sigma (filter_segments' 2.0/2.5 SD ratio). Cells with fewer
+    than min_cell_size segments are kept whole.
+
+    Returns (filtered_dict, dropped, bands) like filter_segments; bands maps
+    (subj, condition) -> {channel: {'median', 'sigma', 'lo', 'hi'}}.
+    """
+    subjects = [s for s, d in seg_dict.items() if isinstance(d, dict)]
+    floor = {}
+    for key in muscle_keys:
+        pooled = [np.asarray(seg) for s in subjects for seg in seg_dict[s].get(key, [])]
+        if pooled:
+            floor[key] = floor_frac * np.std(np.stack(pooled), axis=0).mean()
+
+    filtered_dict, dropped, bands = {}, [], {}
+    for subj, data in seg_dict.items():
+        if not isinstance(data, dict):
+            filtered_dict[subj] = data
+            continue
+
+        n_segs = len(next(
+            (v for v in data.values() if isinstance(v, list) and len(v) > 0), []
+        ))
+        conds = ([condition_fn(c) for c in data[condition_key]] if condition_key in data
+                 else [None] * n_segs)
+        bad_muscles_per_seg = [[] for _ in range(n_segs)]
+
+        for cond in dict.fromkeys(conds):
+            idx = np.array([i for i, c in enumerate(conds) if c == cond])
+            if len(idx) < min_cell_size:
+                continue
+            bands[(subj, cond)] = {}
+            for key in muscle_keys:
+                if key not in data or key not in floor:
+                    continue
+                arr = np.stack([np.asarray(data[key][i]) for i in idx])
+                med = np.median(arr, axis=0)
+                sigma = np.maximum(1.4826 * np.median(np.abs(arr - med), axis=0), floor[key])
+                lo, hi = med - band_k * sigma, med + band_k * sigma
+                bands[(subj, cond)][key] = {'median': med, 'sigma': sigma, 'lo': lo, 'hi': hi}
+                excess = np.maximum(arr - hi, 0) + np.maximum(lo - arr, 0)
+                rms_excess = np.sqrt(np.mean(excess ** 4, axis=1))   # catches peaky outliers
+                pct_outside = np.mean(np.abs(arr - med) > 0.8 * band_k * sigma, axis=1)
+                for j in np.where((rms_excess > rms_threshold) | (pct_outside > mean_threshold))[0]:
+                    bad_muscles_per_seg[idx[j]].append(key)
+
+        keep_mask = np.ones(n_segs, dtype=bool)
+        for i, bad in enumerate(bad_muscles_per_seg):
+            is_bad = (consistency_mode == 'any' and len(bad) > 0) or \
+                     (consistency_mode == 'all' and len(bad) == len(muscle_keys))
+            if is_bad:
+                keep_mask[i] = False
+                dropped.append((subj, i, bad))
+
+        filtered_dict[subj] = {}
+        for key, val in data.items():
+            if isinstance(val, list) and len(val) == n_segs:
+                filtered_dict[subj][key] = [s for s, keep in zip(val, keep_mask) if keep]
+            else:
+                filtered_dict[subj][key] = val
+
+    return filtered_dict, dropped, bands
+
+
+def _read_opensim_table(path):
+    """Read an OpenSim .sto/.mot file (header ends at 'endheader') into a DataFrame."""
+    with open(path) as f:
+        for n, line in enumerate(f):
+            if line.strip().lower() == 'endheader':
+                break
+    return pd.read_csv(path, sep=r'\s+', skiprows=n + 1)
+
+
+DEFAULT_RESERVE_COORDS = ('hip_flexion', 'hip_adduction', 'knee_angle', 'ankle_angle')
+
+
+def stance_reserve_fractions(seg_times, so_dir, id_dir, coords=DEFAULT_RESERVE_COORDS,
+                             so_filename='{trial}/results_forces.sto',
+                             id_filename='{trial}_id_filtered.mot'):
+    """
+    Static-optimization quality per stance cycle: peak |reserve actuator| over
+    peak |inverse-dynamics moment| on the stance leg, for each coordinate in
+    coords. Hicks et al. (2015) suggest reserves stay below ~5% of the peak net
+    joint moment; larger values mean the muscles couldn't produce the moment.
+
+    Walks seg_times in data_to_segs' order (subject -> trial -> side -> window),
+    so row k is cycle k of that subject's segments; filter_segments_by_rules
+    checks that alignment via the trial names. Reads {so_dir}/{so_filename}
+    (columns '<coord>_<r|l>_reserve') and {id_dir}/{id_filename} (columns
+    '<coord>_<r|l>_moment'); both file names may use {subject} and {trial}
+    (Uhlrich: '{subject}/StaticOpt/{trial}/results_forces.sto').
+
+    Returns {subject: {'trial_name': [...], 'coords': tuple(coords),
+                       'reserve_frac': (n_cycles, len(coords)) array}}.
+    A zero ID moment gives NaN, which never trips the rule.
+    """
+    out = {}
+    for subject, trials in seg_times.items():
+        names, rows = [], []
+        for trial_name, sides in trials.items():
+            so = _read_opensim_table(os.path.join(
+                so_dir, so_filename.format(subject=subject, trial=trial_name)))
+            idm = _read_opensim_table(os.path.join(
+                id_dir, id_filename.format(subject=subject, trial=trial_name)))
+            for side, windows in sides.items():
+                side = side.lower()
+                if side not in ('right', 'left'):
+                    continue
+                sfx = side[0]
+                for s, e in windows:
+                    so_win = so[(so['time'] >= s) & (so['time'] <= e)]
+                    id_win = idm[(idm['time'] >= s) & (idm['time'] <= e)]
+                    row = []
+                    for c in coords:
+                        res = so_win['%s_%s_reserve' % (c, sfx)].abs().max()
+                        mom = id_win['%s_%s_moment' % (c, sfx)].abs().max()
+                        row.append(res / mom if mom > 0 else np.nan)
+                    names.append(trial_name)
+                    rows.append(row)
+        out[subject] = {'trial_name': names, 'coords': tuple(coords),
+                        'reserve_frac': np.array(rows, dtype=float).reshape(len(rows), len(coords))}
+    return out
+
+
+def match_runs_to_trials(run_subjects, trial_names):
+    """
+    Name each run of a multi-run OpenSim log, which doesn't record its trial:
+    the k-th run of a subject is that subject's k-th entry of trial_names (the
+    order the batch ran them). Matching per subject keeps the rest aligned when
+    a subject's runs are missing from the log. A run beyond a subject's trials
+    gets None.
+    """
+    by_subj = {}
+    for t in trial_names:
+        by_subj.setdefault(t.split('_')[0], []).append(t)
+    seen, names = {}, []
+    for subj in run_subjects:
+        k = seen.get(subj, 0)
+        seen[subj] = k + 1
+        trials = by_subj.get(subj, [])
+        names.append(trials[k] if k < len(trials) else None)
+    return names
+
+
+_IK_RUN = re.compile(r"MODEL:\s*(\S+)[\s\S]*?InverseKinematicsTool completed\s+\d+\s+frames")
+_IK_FRAME = re.compile(r"Frame \d+ \(t = ([0-9.eE+-]+)\):.*?RMS = ([0-9.eE+-]+), "
+                       r"max = ([0-9.eE+-]+) \(([^)]+)\)")
+
+
+def parse_ik_log_frames(file_path, trial_names):
+    """
+    Per-frame marker errors from an OpenSim IK log holding many runs (e.g.
+    results/Silder/IK/Combined_ik_log.txt), each run matched to its trial by
+    match_runs_to_trials (the subject is the model name up to its first '_').
+
+    Returns {trial: DataFrame(time, rms, max, max_marker)}, errors in m. OpenSim
+    logs only each frame's worst marker.
+    """
+    with open(file_path) as f:
+        text = f.read()
+    runs = list(_IK_RUN.finditer(text))
+    names = match_runs_to_trials([r.group(1).split('_')[0] for r in runs], trial_names)
+    out = {}
+    for run, trial in zip(runs, names):
+        if trial is None:
+            continue
+        frames = _IK_FRAME.findall(run.group(0))
+        out[trial] = pd.DataFrame({'time': [float(f[0]) for f in frames],
+                                   'rms': [float(f[1]) for f in frames],
+                                   'max': [float(f[2]) for f in frames],
+                                   'max_marker': [f[3] for f in frames]})
+    return out
+
+
+def _read_trc(path):
+    """
+    Marker trajectories from a .trc file: (time, {marker: (n_frames, 3) array in
+    m}). Samples stored as exactly (0, 0, 0) -- how marker gaps are written --
+    become NaN.
+    """
+    with open(path) as f:
+        lines = f.read().splitlines()
+    scale = 0.001 if lines[2].split()[4].lower() == 'mm' else 1.0
+    names = lines[3].split()[2:]
+    # data start right after the X1/Y1/Z1 line, with or without a blank line
+    data = np.array([line.split() for line in lines[5:] if line.strip()], dtype=float)
+    markers = {}
+    for j, name in enumerate(names):
+        xyz = data[:, 2 + 3 * j:5 + 3 * j] * scale
+        xyz[(xyz == 0).all(axis=1)] = np.nan
+        markers[name] = xyz
+    return data[:, 1], markers
+
+
+def clip_stances_to_capture(seg_times, marker_dir, filename='{trial}_transformed.trc'):
+    """
+    Drop stance windows that start before or end after the trial's motion
+    capture (its .trc), keeping the rest of seg_times' structure and order.
+    IK, and so SO/JRA, cannot cover them: data_to_segs would raise (or, without
+    require_coverage, stretch the shorter muscle segment onto the GRF one).
+    Silder Y8's markers stop ~0.5 s before its force plates in every trial.
+    A window may overhang by up to one marker frame.
+    Returns (clipped seg_times, [(trial, side, start, end, capture start, capture end)]).
+    """
+    clipped, removed = {}, []
+    for subject, trials in seg_times.items():
+        clipped[subject] = {}
+        for trial_name, sides in trials.items():
+            with open(os.path.join(marker_dir, filename.format(trial=trial_name))) as f:
+                rows = [line.split() for line in f.read().splitlines()[5:] if line.strip()]
+            t = np.array([float(r[1]) for r in rows])
+            tol = np.median(np.diff(t))
+            clipped[subject][trial_name] = {}
+            for side, windows in sides.items():
+                if not isinstance(windows, (list, tuple)):
+                    clipped[subject][trial_name][side] = windows
+                    continue
+                keep = []
+                for w in windows:
+                    s, e = w
+                    if s < t[0] - tol or e > t[-1] + tol:
+                        removed.append((trial_name, side, s, e, t[0], t[-1]))
+                    else:
+                        keep.append(w)
+                clipped[subject][trial_name][side] = keep
+    return clipped, removed
+
+
+def write_opensim_table(path, df, name='table', comment=None):
+    """Write a DataFrame (first column 'time') as an OpenSim .sto that
+    _read_opensim_table reads back."""
+    with open(path, 'w', newline='\n') as f:
+        f.write(f'{name}\nversion=1\nnRows={len(df)}\nnColumns={df.shape[1]}\ninDegrees=no\n')
+        if comment:
+            f.write(f'# {comment}\n')
+        f.write('endheader\n')
+        df.to_csv(f, sep='\t', index=False, lineterminator='\n', float_format='%.6g')
+
+
+def trc_zero_gaps_to_nan(src, dst, markers=None):
+    """
+    Copy a .trc, rewriting marker samples stored as exactly (0, 0, 0) -- how
+    gaps were exported -- as NaN, which OpenSim treats as missing instead of
+    as a marker at the lab origin. markers: limit to these names (default
+    all). Returns the number of samples rewritten; writes dst only if > 0.
+    """
+    with open(src) as f:
+        lines = f.read().splitlines()
+    names = lines[3].split()[2:]
+    cols = [j for j, n in enumerate(names) if markers is None or n in markers]
+    out, n_fixed = lines[:5], 0
+    for line in lines[5:]:                 # blank / short lines pass through unchanged
+        tok = line.split('\t')
+        if len(tok) < 2 + 3 * len(names):
+            out.append(line)
+            continue
+        for j in cols:
+            k = 2 + 3 * j
+            xyz = tok[k:k + 3]
+            if all(v.strip() for v in xyz) and all(float(v) == 0.0 for v in xyz):
+                tok[k:k + 3] = ['NaN'] * 3
+                n_fixed += 1
+        out.append('\t'.join(tok))
+    if n_fixed:
+        with open(dst, 'w', newline='\n') as f:
+            f.write('\n'.join(out) + '\n')
+    return n_fixed
+
+
+def find_offset_clusters(marker_errors, min_offset=0.08, min_size=3):
+    """
+    Marker clusters (markers sharing a name up to trailing digits, e.g.
+    'R.SH1'-'R.SH4' -> 'R.SH', at least min_size of them) whose every marker's
+    median IK error exceeds min_offset m: a cluster that moved as a block after
+    the static trial, which IK can't fit and which pulls the segment off.
+    (Silder: such clusters sit 11-15 cm off; the next-largest are OA11's left
+    thigh at <= 6.8 cm, which switching off doesn't improve.)
+    marker_errors: DataFrame of per-marker errors (read_ik_marker_errors).
+    Returns {cluster: [marker names]}.
+    """
+    groups = {}
+    for col in marker_errors.columns:
+        m = re.match(r'^(.*?)(\d+)$', col)
+        if m and col not in ('time', 'rms', 'max', 'max_marker'):
+            groups.setdefault(m.group(1), []).append(col)
+    med = marker_errors.median(numeric_only=True)
+    return {g: cols for g, cols in groups.items()
+            if len(cols) >= min_size and all(med[c] > min_offset for c in cols)}
+
+
+def read_ik_marker_errors(err_dir, trials=None, filename='{trial}_marker_errors.sto'):
+    """
+    Per-marker IK errors written by inverse_kinmatics(marker_errors_dir=...):
+    {trial: DataFrame(time, <marker>..., rms, max, max_marker)}, errors in m.
+    trials: names to load (default every file in err_dir); missing ones are
+    skipped. stance_kinematic_checks takes this as ik_frames.
+    """
+    if trials is None:
+        suffix = filename.format(trial='')
+        trials = [f[:-len(suffix)] for f in sorted(os.listdir(err_dir)) if f.endswith(suffix)]
+        trials = [t for t in trials if not t.endswith('_ik')]   # OpenSim's {trial}_ik_marker_errors
+    out = {}
+    for trial in trials:
+        path = os.path.join(err_dir, filename.format(trial=trial))
+        if not os.path.exists(path):
+            continue
+        df = _read_opensim_table(path)
+        err = df.drop(columns='time')
+        df['rms'] = np.sqrt((err ** 2).mean(axis=1))
+        df['max'] = err.max(axis=1)
+        df['max_marker'] = err.idxmax(axis=1)
+        out[trial] = df
+    return out
+
+
+def ik_tracked_markers(setup_path):
+    """Markers an IK setup .xml tracks: IKMarkerTasks applied with weight > 0."""
+    import xml.etree.ElementTree as ET
+    tracked = []
+    for task in ET.parse(setup_path).getroot().iter('IKMarkerTask'):
+        applied = (task.findtext('apply') or 'true').strip().lower() == 'true'
+        if applied and float(task.findtext('weight') or 0) > 0:
+            tracked.append(task.get('name'))
+    return tracked
+
+
+def ik_marker_errors_from_locations(trc_path, locations_path, markers=None):
+    """
+    Per-frame, per-marker IK errors (m) for an IK run done elsewhere (Uhlrich's
+    came with the dataset): distance between each experimental marker (.trc)
+    and its model marker ({trial}_ik_model_marker_locations.sto, columns
+    '<marker>_tx/_ty/_tz', m), frames matched to the nearest .trc time.
+    markers: names to compare (default every marker in both files); marker
+    gaps give NaN. Returns DataFrame(time, <marker>...), the table
+    inverse_kinmatics writes and read_ik_marker_errors reads.
+    """
+    t_trc, trc = _read_trc(trc_path)
+    loc = _read_opensim_table(locations_path)
+    names = [m for m in (trc if markers is None else markers) if m in trc and m + '_tx' in loc]
+    t_loc = loc['time'].to_numpy()
+    j = np.clip(np.searchsorted(t_trc, t_loc), 1, len(t_trc) - 1)
+    j -= (t_loc - t_trc[j - 1]) < (t_trc[j] - t_loc)
+    err = {m: np.linalg.norm(loc[[m + '_tx', m + '_ty', m + '_tz']].to_numpy() - trc[m][j], axis=1)
+           for m in names}
+    return pd.DataFrame({'time': t_loc, **err})
+
+
+def _held_max(x, n):
+    """Largest value x stays at or above for n consecutive samples (NaN if none)."""
+    if len(x) < n:
+        return np.nan
+    held = np.lib.stride_tricks.sliding_window_view(x, n).min(axis=1).max()
+    return held if np.isfinite(held) else np.nan
+
+
+def _marker_side(name):
+    """'R' / 'L' for a side-prefixed marker name ('R.Heel', 'L.TH1', 'r_calc',
+    'L_5meta', 'r.ASIS', 'R_HJC'), else None."""
+    pre = name[:2].upper()
+    return pre[0] if pre in ('R.', 'R_', 'L.', 'L_') else None
+
+
+def stance_kinematic_checks(seg_times, marker_dir, grf_pickle_dir, ik_frames=None,
+                            ik_dir=None, marker_filename='{trial}_transformed.trc',
+                            ik_filename='{trial}_ik_filtered.mot',
+                            heel_marker='{S}.Heel', toe_marker='{S}.MT5',
+                            angle_coord='ankle_angle', n_points=100,
+                            load_frac=0.1, min_duration=0.02,
+                            grf_filename=None, ik_key='{trial}'):
+    """
+    Per-cycle checks that the force plates, markers and IK describe the same
+    foot, for filter_segments_by_rules:
+
+    cop_outside_foot (m): how far the stance foot's COP lies outside the span
+      from its heel marker to its toe marker along x (walking direction taken
+      from heel -> toe), held for min_duration while the foot carries more than
+      load_frac x its peak vertical force (negative: the COP stays that far
+      inside). A COP well outside the foot means the plate is measuring another
+      load as well -- e.g. the other foot landing on the same plate. NaN if no
+      frame qualifies.
+    ik_marker_err (m): worst IK error of any stance-side marker ('R.' / 'L.'
+      prefix) in any frame of the stance. A marker glitch or dropout throws
+      that frame's joint angles, and the ID moments and muscle forces built on
+      them, off. ik_frames is either read_ik_marker_errors' per-marker tables or
+      parse_ik_log_frames' log summary; the log keeps only each frame's worst
+      marker, so there only frames whose worst marker is on the stance side
+      count. NaN when the trial isn't in ik_frames (or ik_frames is None).
+    ankle_angle (deg, n_cycles x n_points): the stance leg's IK angle_coord over
+      the stance window, from {ik_dir}/{ik_filename}; only when ik_dir is given.
+      filter_segments_by_rules compares it with the subject's other cycles.
+
+    GRFs come from the pickle {grf_pickle_dir}/{trial}, or with grf_filename
+    the .mot/.sto {grf_pickle_dir}/{grf_filename} (right foot 'ground_force_*',
+    left '1_ground_force_*'), markers from {marker_dir}/{marker_filename};
+    marker gaps stored as zeros are ignored. File names may use {subject} and
+    {trial}; ik_frames is looked up by ik_key (e.g. '{subject}_{trial}' when
+    trial names repeat across subjects, as in Uhlrich). heel_marker/toe_marker
+    are templates over {S} ('R'/'L') or {'right': ..., 'left': ...} dicts; a
+    marker is on a side if its name starts with 'R.'/'R_' or 'L.'/'L_' (any
+    case). Walks seg_times in data_to_segs' order (subject -> trial -> side ->
+    window), like stance_reserve_fractions.
+
+    Returns {subject: {'trial_name': [...], 'cop_outside_foot': array,
+                       'ik_marker_err': array[, 'ankle_angle': array]}}.
+    """
+    out = {}
+    for subject, trials in seg_times.items():
+        names, cop_out, ik_err, angles = [], [], [], []
+        for trial_name, sides in trials.items():
+            names_kw = dict(subject=subject, trial=trial_name)
+            tm, markers = _read_trc(os.path.join(marker_dir, marker_filename.format(**names_kw)))
+            if grf_filename is None:
+                grf = pd.read_pickle(os.path.join(grf_pickle_dir, trial_name))
+            else:
+                grf = _read_opensim_table(os.path.join(grf_pickle_dir,
+                                                       grf_filename.format(**names_kw)))
+            frames = ik_frames.get(ik_key.format(**names_kw)) if ik_frames is not None else None
+            ik = (_read_opensim_table(os.path.join(ik_dir, ik_filename.format(**names_kw)))
+                  if ik_dir is not None else None)
+            n_held = max(1, int(round(min_duration / np.median(np.diff(tm)))))
+            for side, windows in sides.items():
+                side = side.lower()
+                if side not in ('right', 'left'):
+                    continue
+                S = side[0].upper()
+                pre = '' if side == 'right' else '1_'
+                heel_name, toe_name = (m[side] if isinstance(m, dict) else m.format(S=S)
+                                       for m in (heel_marker, toe_marker))
+                heel = markers[heel_name][:, 0]
+                toe = markers[toe_name][:, 0]
+                for s, e in windows:
+                    sel = (tm >= s) & (tm <= e)
+                    fy = np.interp(tm[sel], grf['time'], grf[pre + 'ground_force_vy'])
+                    cop = np.interp(tm[sel], grf['time'], grf[pre + 'ground_force_px'])
+                    h, t = heel[sel], toe[sel]
+                    d = np.sign(np.nanmedian(t - h)) if np.isfinite(t - h).any() else np.nan
+                    outside = np.fmax(d * (cop - t), d * (h - cop))
+                    outside[~np.isfinite(outside) | (fy <= load_frac * fy.max())] = -np.inf
+                    cop_out.append(_held_max(outside, n_held))
+                    if frames is None:
+                        ik_err.append(np.nan)
+                    else:
+                        f = frames[(frames['time'] >= s) & (frames['time'] <= e)]
+                        side_cols = [c for c in f.columns if _marker_side(c) == S]
+                        if side_cols:            # per-marker errors: every stance-side marker
+                            ik_err.append(f[side_cols].max().max() if len(f) else np.nan)
+                        else:                    # IK log: only each frame's worst marker
+                            f = f[f['max_marker'].map(_marker_side) == S]
+                            ik_err.append(f['max'].max() if len(f) else np.nan)
+                    if ik is not None:
+                        angles.append(np.interp(np.linspace(s, e, n_points), ik['time'],
+                                                ik['%s_%s' % (angle_coord, side[0])]))
+                    names.append(trial_name)
+        out[subject] = {'trial_name': names, 'cop_outside_foot': np.array(cop_out, dtype=float),
+                        'ik_marker_err': np.array(ik_err, dtype=float)}
+        if ik_dir is not None:
+            out[subject]['ankle_angle'] = np.array(angles, dtype=float).reshape(-1, n_points)
+    return out
+
+
+DEFAULT_FORCE_CAP_CHANNELS = {
+    'hip_jrf':   ('hip_fx', 'hip_fy', 'hip_fz'),
+    'knee_jrf':  ('knee_fx', 'knee_fy', 'knee_fz'),
+    'ankle_jrf': ('ankle_fx', 'ankle_fy', 'ankle_fz'),
+    'achilles':  ('achilles',),
+}
+
+
+def filter_segments_by_rules(
+    seg_dict,
+    condition_fn,
+    condition_key='trial_name',
+    reserve_fractions=None,
+    contact_min_frac=0.8,
+    edge_max_bw=0.2,
+    reserve_max_frac=0.05,
+    force_cap_mult=2.0,
+    force_cap_channels=DEFAULT_FORCE_CAP_CHANNELS,
+    kinematic_checks=None,
+    cop_outside_max=0.25,
+    ik_marker_max=0.30,
+    ankle_angle_max_dev=40.0,
+    angle_core=(0.1, 0.9),
+    grf_key='grf_y',
+    gravity=9.81,
+):
+    """
+    Rule-based cycle screen for missteps and implausible static-optimization
+    solutions. Each rule is a physical criterion that can be stated in a
+    methods section, rather than a statistical band; set a threshold to None to
+    disable that rule.
+
+    Partial force-plate contact (a misstep -- part of the foot off the plate):
+      the first-half peak, second-half peak, or mean of grf_key is below
+      contact_min_frac x the median of that subject's cycles in the same
+      condition (condition_fn(seg_dict[subj][condition_key][i]); Silder: speed).
+      Reasons: 'contact_pk1', 'contact_pk2', 'contact_mean'.
+    Stance not complete on the plate: grf_key at the first or last sample above
+      edge_max_bw x body weight (grf_key in N/kg, divided by gravity) -- heel
+      strike or toe-off happened off the plate, e.g. a single-peak cycle whose
+      push-off never reaches the plate. Reasons: 'contact_start', 'contact_end'.
+    Implausible static optimization:
+      - any stance-leg reserve fraction from stance_reserve_fractions above
+        reserve_max_frac (reason 'reserve_<coord>'); skipped if
+        reserve_fractions is None.
+      - the peak resultant of any force_cap_channels group (component keys
+        missing from the data are skipped) above force_cap_mult x the cohort
+        median of that peak (reason 'cap_<name>').
+    Force plates and markers disagree (from stance_kinematic_checks; skipped if
+    kinematic_checks is None; NaN never trips):
+      - the stance foot's COP more than cop_outside_max m outside its heel-toe
+        marker span (reason 'cop_outside_foot'): the plate is also loaded by
+        something else, e.g. the other foot landing on the same plate.
+      - a stance-side marker fit worse than ik_marker_max m in some IK frame
+        (reason 'ik_marker'): a marker glitch that throws that frame's
+        kinematics off.
+      - the stance leg's IK ankle angle more than ankle_angle_max_dev degrees
+        from the median of that subject's cycles in the same condition, at any
+        point within angle_core (fraction of stance; reason 'ik_ankle_angle'):
+        a bad IK solution, which rotates the talus frame the ankle JRF is
+        expressed in. Needs 'ankle_angle' in kinematic_checks (ik_dir given).
+
+    Returns (filtered_dict, dropped, metrics) like the other filters: dropped is
+    [(subj, i, [reasons])], and metrics maps subj -> {metric: per-cycle array}
+    (contact ratios, cap ratios, reserve fractions, kinematic checks) for
+    threshold sweeps.
+    """
+    def _check_aligned(per_cycle, subj, data, what):
+        if list(per_cycle['trial_name']) != list(data.get('trial_name', [])):
+            raise ValueError('%s for %s are not aligned with its segments (different '
+                             'trial-name sequence); were they computed from the same '
+                             'stance windows?' % (what, subj))
+
+    subjects = [s for s, d in seg_dict.items() if isinstance(d, dict)]
+    caps = {name: keys for name, keys in force_cap_channels.items()
+            if subjects and all(k in seg_dict[subjects[0]] for k in keys)}
+
+    metrics = {}
+    for subj in subjects:
+        data = seg_dict[subj]
+        grf = (np.stack([np.asarray(seg) for seg in data[grf_key]]) if data[grf_key]
+               else np.empty((0, 2)))
+        half = grf.shape[1] // 2
+        m = {'pk1': grf[:, :half].max(axis=1) if len(grf) else np.array([]),
+             'pk2': grf[:, half:].max(axis=1) if len(grf) else np.array([]),
+             'mean': grf.mean(axis=1) if len(grf) else np.array([])}
+        conds = np.array([condition_fn(c) for c in data[condition_key]]) if condition_key in data \
+            else np.zeros(len(grf))
+        for key in ('pk1', 'pk2', 'mean'):
+            rel = np.full(len(grf), np.nan)
+            for cond in np.unique(conds):
+                sel = conds == cond
+                rel[sel] = m[key][sel] / np.median(m[key][sel])
+            m['contact_%s_rel' % key] = rel
+        m['contact_start_bw'] = grf[:, 0] / gravity if len(grf) else np.array([])
+        m['contact_end_bw'] = grf[:, -1] / gravity if len(grf) else np.array([])
+        for name, keys in caps.items():
+            comps = [np.stack([np.asarray(seg) for seg in data[k]]) for k in keys]
+            m['peak_' + name] = np.sqrt(sum(c ** 2 for c in comps)).max(axis=1)
+        if reserve_fractions is not None:
+            rf = reserve_fractions[subj]
+            _check_aligned(rf, subj, data, 'reserve_fractions')
+            for j, coord in enumerate(rf['coords']):
+                m['reserve_' + coord] = rf['reserve_frac'][:, j]
+        if kinematic_checks is not None:
+            kc = kinematic_checks[subj]
+            _check_aligned(kc, subj, data, 'kinematic_checks')
+            m['cop_outside_foot'] = kc['cop_outside_foot']
+            m['ik_marker_err'] = kc['ik_marker_err']
+            if 'ankle_angle' in kc:
+                ang = kc['ankle_angle']
+                g = np.linspace(0, 1, ang.shape[1])
+                core = (g >= angle_core[0]) & (g <= angle_core[1])
+                dev = np.full(len(ang), np.nan)
+                for cond in np.unique(conds):
+                    sel = conds == cond
+                    dev[sel] = np.abs(ang[sel] - np.median(ang[sel], axis=0))[:, core].max(axis=1)
+                m['ankle_angle_dev'] = dev
+        metrics[subj] = m
+
+    for name in caps:
+        cohort_median = np.median(np.concatenate([metrics[s]['peak_' + name] for s in subjects]))
+        for s in subjects:
+            metrics[s]['cap_%s_rel' % name] = metrics[s]['peak_' + name] / cohort_median
+
+    filtered_dict, dropped = {}, []
+    for subj, data in seg_dict.items():
+        if not isinstance(data, dict):
+            filtered_dict[subj] = data
+            continue
+        m = metrics[subj]
+        n_segs = len(data[grf_key])
+        reasons = [[] for _ in range(n_segs)]
+        for i in range(n_segs):
+            if contact_min_frac is not None:
+                for key in ('pk1', 'pk2', 'mean'):
+                    if m['contact_%s_rel' % key][i] < contact_min_frac:
+                        reasons[i].append('contact_' + key)
+            if edge_max_bw is not None:
+                for edge in ('start', 'end'):
+                    if m['contact_%s_bw' % edge][i] > edge_max_bw:
+                        reasons[i].append('contact_' + edge)
+            if reserve_max_frac is not None and reserve_fractions is not None:
+                for coord in reserve_fractions[subj]['coords']:
+                    if m['reserve_' + coord][i] > reserve_max_frac:   # NaN never trips
+                        reasons[i].append('reserve_' + coord)
+            if force_cap_mult is not None:
+                for name in caps:
+                    if m['cap_%s_rel' % name][i] > force_cap_mult:
+                        reasons[i].append('cap_' + name)
+            if kinematic_checks is not None:
+                if cop_outside_max is not None and m['cop_outside_foot'][i] > cop_outside_max:
+                    reasons[i].append('cop_outside_foot')
+                if ik_marker_max is not None and m['ik_marker_err'][i] > ik_marker_max:
+                    reasons[i].append('ik_marker')
+                if (ankle_angle_max_dev is not None and 'ankle_angle_dev' in m
+                        and m['ankle_angle_dev'][i] > ankle_angle_max_dev):
+                    reasons[i].append('ik_ankle_angle')
+        keep_mask = np.array([not r for r in reasons], dtype=bool)
+        dropped += [(subj, i, r) for i, r in enumerate(reasons) if r]
+        filtered_dict[subj] = {}
+        for key, val in data.items():
+            if isinstance(val, list) and len(val) == n_segs:
+                filtered_dict[subj][key] = [s for s, keep in zip(val, keep_mask) if keep]
+            else:
+                filtered_dict[subj][key] = val
+
+    return filtered_dict, dropped, metrics
 
 
 def filter_segs_by_metadata(segs, key, values):

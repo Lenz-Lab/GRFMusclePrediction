@@ -6,6 +6,13 @@ import numpy as np
 import opensim as osim
 import pandas as pd
 
+from .data_utils import (
+    _read_opensim_table,
+    _read_trc,
+    match_runs_to_trials,
+    trc_zero_gaps_to_nan,
+    write_opensim_table,
+)
 from .signal_processing import filter_id, filter_ik
 
 
@@ -33,29 +40,89 @@ def scale_generic(root_dir: str, mass: float, static_pose_filename: str, scaling
     del scale_tool
     gc.collect()
 
-def inverse_kinmatics(root_dir: str, tracking_data_filepath: str, model: osim.Model, 
-                      ik_raw_dir: str, ik_filtered_dir: str, setup_dir: str):
+def inverse_kinmatics(root_dir: str, tracking_data_filepath: str, model: osim.Model,
+                      ik_raw_dir: str, ik_filtered_dir: str, setup_dir: str,
+                      marker_errors_dir: str = None, disabled_markers=()):
+    """
+    IK over the whole marker file. (The generic setup's time_range stops at
+    2.9 s; up to v4 that cut 118 Silder trials short, and ID/SO with them.)
+
+    disabled_markers: IK marker tasks switched off for this trial, e.g. a
+    cluster that moved after the static trial (find_offset_clusters).
+    marker_errors_dir: also write {trial}_marker_errors.sto there -- the
+    per-frame distance (m) between each tracked marker and its model marker.
+    Returns the tracked marker names.
+    """
     os.chdir(root_dir)
+    for d in (ik_raw_dir, ik_filtered_dir) + ((marker_errors_dir,) if marker_errors_dir else ()):
+        os.makedirs(d, exist_ok=True)
     subj_trial_speed = os.path.basename(tracking_data_filepath).replace('_transformed.trc', '')
-    
+    time, measured = _read_trc(tracking_data_filepath)
+
     ik_tool = osim.InverseKinematicsTool(os.path.join(setup_dir, 'generic_ik_setup.xml'))
-    ik_tool.set_report_marker_locations(False)
+    ik_tool.setName(subj_trial_speed)
     ik_tool.setModel(model)
-    ik_tool.setMarkerDataFileName(tracking_data_filepath)
+    ik_tool.setStartTime(float(time[0]))
+    ik_tool.setEndTime(float(time[-1]))
+    tasks = ik_tool.getIKTaskSet()
+    for name in disabled_markers:
+        tasks.get(name).setApply(False)
+    tracked = [tasks.get(i).getName() for i in range(tasks.getSize())
+               if tasks.get(i).getApply() and tasks.get(i).getWeight() > 0
+               and osim.IKMarkerTask.safeDownCast(tasks.get(i)) is not None]
+    # gaps exported as (0, 0, 0) would be fitted as markers at the lab origin
+    clean_trc = os.path.join(ik_raw_dir, f'{subj_trial_speed}_ik_input.trc')
+    if trc_zero_gaps_to_nan(tracking_data_filepath, clean_trc, markers=tracked):
+        ik_tool.setMarkerDataFileName(clean_trc)
+    else:
+        ik_tool.setMarkerDataFileName(tracking_data_filepath)
+    ik_tool.set_report_marker_locations(marker_errors_dir is not None)
+    if marker_errors_dir is not None:
+        ik_tool.setResultsDir(marker_errors_dir)
     ik_tool.setOutputMotionFileName(os.path.join(ik_raw_dir, f'{subj_trial_speed}_ik.mot'))
     ik_tool.run()
-    
+
     filter_ik(
         os.path.join(ik_raw_dir, f'{subj_trial_speed}_ik.mot'),
         os.path.join(ik_filtered_dir, f'{subj_trial_speed}_ik_filtered.mot')
     )
+    if marker_errors_dir is not None:
+        loc_path = os.path.join(marker_errors_dir,
+                                f'{subj_trial_speed}_ik_model_marker_locations.sto')
+        loc = _read_opensim_table(loc_path)
+        # a task whose marker isn't in both the model and the file is skipped by IK
+        tracked = [n for n in tracked if f'{n}_tx' in loc and n in measured]
+        errors = {'time': loc['time'].to_numpy()}
+        for name in tracked:
+            model_xyz = loc[[f'{name}_tx', f'{name}_ty', f'{name}_tz']].to_numpy()
+            meas_xyz = np.column_stack([np.interp(errors['time'], time, measured[name][:, k])
+                                        for k in range(3)])
+            errors[name] = np.linalg.norm(model_xyz - meas_xyz, axis=1)
+        errors_path = os.path.join(marker_errors_dir, f'{subj_trial_speed}_marker_errors.sto')
+        write_opensim_table(errors_path, pd.DataFrame(errors), name='marker_errors',
+                            comment='distance (m) between each tracked marker and its model marker'
+                                    + (f'; disabled: {",".join(disabled_markers)}'
+                                       if disabled_markers else ''))
+        os.remove(loc_path)
+        # OpenSim's own summary (total squared error / RMS / max per frame) is
+        # derivable from the table above
+        opensim_summary = os.path.join(marker_errors_dir,
+                                       f'{subj_trial_speed}_ik_marker_errors.sto')
+        if os.path.exists(opensim_summary):
+            os.remove(opensim_summary)
     del ik_tool
     gc.collect()
+    return tracked
 
-def inverse_dynamics(root_dir: str, force_data_filepath: str, tracking_data_filepath: str, 
-                     model: osim.Model, loads_dir: str, id_raw_dir: str, 
-                     id_filtered_dir: str, setup_dir: str):
+def inverse_dynamics(root_dir: str, force_data_filepath: str, tracking_data_filepath: str,
+                     model: osim.Model, loads_dir: str, id_raw_dir: str,
+                     id_filtered_dir: str, setup_dir: str, ik_filtered_dir: str = None):
+    # ik_filtered_dir: folder of {trial}_ik_filtered.mot. Defaults to id_raw_dir
+    # with 'ID/raw' -> 'IK/filtered', which only holds when ID and IK share a
+    # results root (v1-v3); v4 writes ID to its own folder but reuses v1 IK.
     os.chdir(root_dir)
+    for d in (loads_dir, id_raw_dir, id_filtered_dir):
+        os.makedirs(d, exist_ok=True)
     subj_trial_speed = os.path.basename(tracking_data_filepath).replace('_transformed.trc', '')
     
     loads = osim.ExternalLoads(os.path.join(setup_dir, 'generic_externalLoads.xml'), True)
@@ -66,9 +133,14 @@ def inverse_dynamics(root_dir: str, force_data_filepath: str, tracking_data_file
     id_tool = osim.InverseDynamicsTool(os.path.join(setup_dir, 'generic_id_setup.xml'))
     id_tool.setModel(model)
     id_tool.setExternalLoadsFileName(loads_path)
-    ik_file = os.path.join(id_raw_dir.replace('ID/raw', 'IK/filtered'), 
-                           f'{subj_trial_speed}_ik_filtered.mot')
+    if ik_filtered_dir is None:
+        ik_filtered_dir = id_raw_dir.replace('ID/raw', 'IK/filtered')
+    ik_file = os.path.join(ik_filtered_dir, f'{subj_trial_speed}_ik_filtered.mot')
     id_tool.setCoordinatesFileName(ik_file)
+    # the coordinates' full range (the generic setup's time_range stops at 3 s)
+    ik_time = _read_opensim_table(ik_file)['time']
+    id_tool.setStartTime(float(ik_time.iloc[0]))
+    id_tool.setEndTime(float(ik_time.iloc[-1]))
     id_tool.set_results_directory(id_raw_dir)
     id_tool.setOutputGenForceFileName(f'{subj_trial_speed}_id.mot')
     id_tool.run()
@@ -209,8 +281,8 @@ def parse_ik_block(block):
     model_match = re.search(r"MODEL:\s*(\S+)", block)
     if model_match:
         data["model"] = model_match.group(1)
-        subj_match = re.match(r"(OA\d+)", data["model"])
-        data["subject"] = subj_match.group(1) if subj_match else None
+        # 'OA1_scaled' -> 'OA1', 'Y14_scaled' -> 'Y14'
+        data["subject"] = data["model"].split("_")[0]
 
     # Extract all frame errors
     frame_lines = re.findall(
@@ -256,16 +328,8 @@ def parse_full_ik_log(file_path, trial_names):
     matches = re.findall(pattern, text, flags=re.S)
     parsed = [parse_ik_block(m) for m in matches]
 
-    # count trials per subject
-    subj_counter = {}
-    trial_ids = []
-    for r in parsed:
-        subj = r.get("subject", "unknown")
-        subj_counter[subj] = subj_counter.get(subj, 0) + 1
-        trial_ids.append(f"{subj}_trial{subj_counter[subj]}")
-    n_matches = len(parsed)
-    n_trials = len(matches)
-    n = min(n_matches, n_trials)
+    # The log doesn't name each run's trial: match per subject in run order, so
+    # a subject missing from the log (Silder Y16) doesn't shift everyone after it.
     df = pd.DataFrame(parsed)
-    df.insert(0, "trial_name", trial_names[:n])
+    df.insert(0, "trial_name", match_runs_to_trials([r["subject"] for r in parsed], trial_names))
     return df

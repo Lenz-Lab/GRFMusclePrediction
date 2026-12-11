@@ -14,9 +14,20 @@
 %   - Removed stray forceReport.end comment inconsistency
 
 %%
-function [] = Main_StaticOptimization_Silder()
+function [] = Main_StaticOptimization_Silder(varargin)
+% Optional name-value pairs override the USER CONFIGURATION below, e.g. to
+% run on another machine or split the batch across MATLAB sessions:
+%   Main_StaticOptimization_Silder('data_dir', 'C:/path/to/repo/', ...
+%       'pipeline', 'v4', 'subjects', {'OA1', 'OA2'})
+% Keys: data_dir, pipeline, subjects, trials, force_dir, ik_dir, id_dir,
+% output_dir, model_dir.
+% Run from this folder (addpath('src') below is relative).
 
-clear all; close all; format compact; clc; fclose all;
+close all; format compact; clc; fclose all;
+opts = struct();
+for k = 1:2:numel(varargin)
+    opts.(varargin{k}) = varargin{k + 1};
+end
 
 % =========================================================================
 % USER CONFIGURATION
@@ -24,6 +35,41 @@ clear all; close all; format compact; clc; fclose all;
 
 % Base directory containing all subject folders and results
 data_dir = '/Users/briankeller/Desktop/GRFMusclePrediction/';
+
+% Force-plate preprocessing version whose GRF + ID files to use (config.yaml
+% silder.results / silder.results.v4). 'v4' merges a foot landing across two
+% plates into one stance and filters COP per contact, its scaled models use
+% the date-matched Y14-Y16 masses (config.yaml Y_masses), and its IK covers
+% whole trials (scripts/run_ik_batch.py); 'v1' is the original run that v1-v3
+% were built from (IK stops at 2.9 s).
+pipeline = 'v4';
+if isfield(opts, 'data_dir'), data_dir = opts.data_dir; end
+if isfield(opts, 'pipeline'), pipeline = opts.pipeline; end
+switch pipeline
+    case 'v4'
+        force_dir  = 'data/processed/Silder/v4/transformed/';
+        ik_dir     = 'results/Silder/v4/IK/filtered/';
+        id_dir     = 'results/Silder/v4/ID/filtered/';
+        output_dir = 'results/Silder/v4/SO/';
+        model_dir  = 'results/Silder/v4/Scaling/';
+    case 'v1'
+        force_dir  = 'data/processed/Silder/';
+        ik_dir     = 'results/Silder/IK/filtered/';
+        id_dir     = 'results/Silder/ID/filtered/';
+        output_dir = 'results/Silder/SO/';
+        model_dir  = 'results/Silder/Scaling/';
+    otherwise
+        error('unknown pipeline %s', pipeline);
+end
+if isfield(opts, 'force_dir'),  force_dir  = opts.force_dir;  end
+if isfield(opts, 'ik_dir'),     ik_dir     = opts.ik_dir;     end
+if isfield(opts, 'id_dir'),     id_dir     = opts.id_dir;     end
+if isfield(opts, 'output_dir'), output_dir = opts.output_dir; end
+if isfield(opts, 'model_dir'),  model_dir  = opts.model_dir;  end
+
+% Skip trials that already have results in output_dir, so an interrupted
+% batch can be restarted (or split across MATLAB sessions by subject_dir).
+skip_existing = true;
 
 % Add source utilities
 addpath(genpath('src'));
@@ -40,6 +86,8 @@ subject_dir = {'OA1',  'OA2',  'OA4',  'OA5',  'OA7',  'OA8',  'OA9',  'OA10', .
 trial_names = {'_80_1',  '_80_2',  '_80_3',  '_80_4',  '_80_5',  ...
                '_100_1', '_100_2', '_100_3', '_100_4', '_100_5', ...
                '_120_1', '_120_2', '_120_3', '_120_4', '_120_5'};
+if isfield(opts, 'subjects'), subject_dir = opts.subjects; end
+if isfield(opts, 'trials'),   trial_names = opts.trials;   end
 
 % Geometry folder for OpenSim models. Leave as [] to use OpenSim default.
 geometryPath = [];
@@ -150,12 +198,17 @@ for i = 1:length(subject_dir)
 
         % --- File paths ---------------------------------------------------
         INPUTS.trialname    = trial_name;
-        INPUTS.forceFilePath  = [data_dir, 'data/processed/Silder/', trial_name, '_transformed.mot'];
-        INPUTS.ikFilePath     = [data_dir, 'results/Silder/IK/filtered/', trial_name, '_ik_filtered.mot'];
-        INPUTS.idFilePath     = [data_dir, 'results/Silder/ID/filtered/', trial_name, '_id_filtered.mot'];
-        INPUTS.outputFilePath = [data_dir, 'results/Silder/SO/', trial_name, '/'];
-        INPUTS.modelDir       = [data_dir, 'results/Silder/Scaling/'];
+        INPUTS.forceFilePath  = [data_dir, force_dir, trial_name, '_transformed.mot'];
+        INPUTS.ikFilePath     = [data_dir, ik_dir, trial_name, '_ik_filtered.mot'];
+        INPUTS.idFilePath     = [data_dir, id_dir, trial_name, '_id_filtered.mot'];
+        INPUTS.outputFilePath = [data_dir, output_dir, trial_name, '/'];
+        INPUTS.modelDir       = [data_dir, model_dir];
         INPUTS.modelName     = [subject_id, '_scaled.osim'];
+
+        if skip_existing && isfile([INPUTS.outputFilePath, 'results_JointReaction_JointRxn_ReactionLoads.sto'])
+            fprintf('Already done, skipping.\n');
+            continue
+        end
 
         % --- Auto-detect trial time range from force file -----------------
         import org.opensim.modeling.*
@@ -168,6 +221,19 @@ for i = 1:length(subject_dir)
             INPUTS.endTime   = time_vec(end);
         catch ME
             warning('Could not read force file for %s: %s\nSkipping trial.', trial_name, ME.message);
+            continue
+        end
+
+        % Clip to the IK frames the ID covers. The force file runs past the
+        % last IK frame, and on 60 Hz trials ID's 6 Hz coordinate filter
+        % resamples onto a grid ending ~2 ms before it (NaN when interpolated).
+        try
+            tIK = storage_time(INPUTS.ikFilePath);
+            tID = storage_time(INPUTS.idFilePath);
+            INPUTS.startTime = max(INPUTS.startTime, tIK(find(tIK >= tID(1) - 1e-6, 1)));
+            INPUTS.endTime   = min(INPUTS.endTime, tIK(find(tIK <= tID(end) + 1e-6, 1, 'last')));
+        catch ME
+            warning('Could not read IK/ID for %s: %s\nSkipping trial.', trial_name, ME.message);
             continue
         end
 
@@ -194,3 +260,13 @@ for i = 1:length(subject_dir)
 end % subject loop
 
 end % Main_StaticOptimization_OAY
+
+
+function t = storage_time(path)
+% Time column of an OpenSim .mot/.sto file.
+import org.opensim.modeling.*
+s = Storage(path);
+col = ArrayDouble();
+s.getTimeColumn(col);
+t = str2num(col); %#ok<ST2NM>
+end

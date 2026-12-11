@@ -23,6 +23,8 @@ dev = [
     "ruff",
     "nbstripout",
     "httpx",
+    "plotly",      # grf_pipeline_utils.cycle_explorer (notebook interactive plots)
+    "anywidget",
 ]
 api = [
     "fastapi",
